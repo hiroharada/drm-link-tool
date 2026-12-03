@@ -27,6 +27,7 @@ import webbrowser
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # UNCパス等で自動のパス追加が効かない場合があるため明示
+import gyosei    # 市区町村コード → 市区町村名(範囲でリンク抽出)
 import jartic    # JARTICトラカン(社内SQL Server)
 import torakan   # 国交省トラカン(交通量API)
 import usage as usage_log   # 利用状況の記録・集計
@@ -822,7 +823,8 @@ def xesc(v):
 def make_xlsx(sheets):
     """標準ライブラリだけで .xlsx を作る。sheets = [{'name','header':[...],'rows':[[...]],'widths':[...]}]"""
     def sheet_xml(sh):
-        rows = [sh['header']] + sh['rows']
+        """シートのXMLを少しずつ返す(行が多くても全体を1つの文字列にしない)"""
+        rows = sh['rows']
         out = ['<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
                '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
@@ -830,21 +832,25 @@ def make_xlsx(sheets):
         for i, w in enumerate(sh.get('widths') or [14] * len(sh['header'])):
             out.append('<col min="%d" max="%d" width="%s" customWidth="1"/>' % (i + 1, i + 1, w))
         out.append('</cols><sheetData>')
-        for r, row in enumerate(rows):
+        cols = [xcol(c) for c in range(max([len(sh['header'])] + [len(r) for r in rows[:1]]))]
+        for r in range(len(rows) + 1):
+            row = sh['header'] if r == 0 else rows[r - 1]
             cells = []
             for c, v in enumerate(row):
-                ref = '%s%d' % (xcol(c), r + 1)
+                ref = '%s%d' % (cols[c] if c < len(cols) else xcol(c), r + 1)
                 st = ' s="1"' if r == 0 else ''
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and r > 0:
                     cells.append('<c r="%s"%s><v>%s</v></c>' % (ref, st, v))
                 else:
                     cells.append('<c r="%s"%s t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>' % (ref, st, xesc(v)))
             out.append('<row r="%d">%s</row>' % (r + 1, ''.join(cells)))
+            if len(out) >= 2000:
+                yield ''.join(out)
+                out = []
         out.append('</sheetData>')
-        if rows:
-            out.append('<autoFilter ref="A1:%s%d"/>' % (xcol(len(sh['header']) - 1), len(rows)))
+        out.append('<autoFilter ref="A1:%s%d"/>' % (xcol(len(sh['header']) - 1), len(rows) + 1))
         out.append('</worksheet>')
-        return ''.join(out)
+        yield ''.join(out)
 
     n = len(sheets)
     ct = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -892,7 +898,9 @@ def make_xlsx(sheets):
         z.writestr('xl/_rels/workbook.xml.rels', wbrels)
         z.writestr('xl/styles.xml', styles)
         for i, sh in enumerate(sheets):
-            z.writestr('xl/worksheets/sheet%d.xml' % (i + 1), sheet_xml(sh))
+            with z.open('xl/worksheets/sheet%d.xml' % (i + 1), 'w') as f:
+                for part in sheet_xml(sh):
+                    f.write(part.encode('utf-8'))
     return buf.getvalue()
 
 
@@ -1215,6 +1223,226 @@ def census_section_route(d, code, cdir, oneway, types, mode):
     return {'v': d.ver, 'code': code, 'name': CENSUS['r3'].get(code, ''), 'dir': cdir, 'waypoints': wp_json,
             'links': len(chain), 'len': round(sec_len), 'missing': len(miss),
             'partial': len(chain) < len({l for _, ls in out.items() for _, l in ls})}
+
+
+# ---------------------------------------------------------------------------
+#  範囲でリンク抽出: 市区町村(DRMの行政CD)で選ぶ / 地図で囲んだ範囲(多角形)で選ぶ。道路種別で絞り込み可
+# ---------------------------------------------------------------------------
+REG_NAMES = {0: '未調査', 1: '規制無し', 2: '通行禁止(条件無)', 3: '通行禁止(条件付)', 4: '一方通行 正方向(条件無)',
+             5: '一方通行 逆方向(条件無)', 6: '一方通行 正方向(条件付)', 7: '一方通行 逆方向(条件付)', 8: '一方通行 正逆切替'}
+AREA_MAX = 1000000       # Excelの行数の上限(1,048,576行)に収まる本数まで
+AREA_DRAW_MAX = 150000   # 地図に描くのはこの本数まで(超えたら件数とExcel出力だけ)
+
+
+def city_name(code):
+    return gyosei.NAMES.get(code) or '行政CD %05d' % code
+
+
+def pref_name(code):
+    p = code // 1000
+    return PREF_NAMES[p] if 0 < p < len(PREF_NAMES) else ''
+
+
+def area_cities(d):
+    """この版にある市区町村 [[行政CD, 都道府県, 市区町村名, リンク数, 政令市名(区のとき)]]"""
+    c = getattr(d, '_area_cities', None)
+    if c is None:
+        cnt = collections.Counter(d.l_gyo)
+        c = d._area_cities = [[g, pref_name(g), city_name(g), n, next((nm for lo, hi, nm in DESIGNATED_CITIES if lo <= g <= hi), '')]
+                              for g, n in sorted(cnt.items()) if g]
+    return c
+
+
+def _ccw(ax, ay, bx, by, cx, cy):
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+class AreaPoly:
+    """地図で囲んだ範囲(多角形)。辺を緯度方向の帯に振り分け、点の内外判定・線分の交差判定をその帯の辺だけで行う"""
+    ROWS = 256
+
+    def __init__(self, pts):
+        try:
+            P = [(round(float(x) * SCALE), round(float(y) * SCALE)) for x, y in pts]
+        except (TypeError, ValueError):
+            raise RouteError('範囲の指定が不正です')
+        if len(P) >= 2 and P[0] == P[-1]:
+            P.pop()
+        if len(P) < 3:
+            raise RouteError('範囲を地図で囲んでください')
+        self.edges = [(P[i][0], P[i][1], P[(i + 1) % len(P)][0], P[(i + 1) % len(P)][1]) for i in range(len(P))]
+        xs, ys = [p[0] for p in P], [p[1] for p in P]
+        self.bbox = (min(xs), min(ys), max(xs), max(ys))
+        self.y0, self.h = self.bbox[1], max(1.0, (self.bbox[3] - self.bbox[1]) / self.ROWS)
+        self.rows = [[] for _ in range(self.ROWS + 1)]
+        for k, (ax, ay, bx, by) in enumerate(self.edges):
+            for r in range(self.row(min(ay, by)), self.row(max(ay, by)) + 1):
+                self.rows[r].append(k)
+
+    def row(self, y):
+        return min(self.ROWS, max(0, int((y - self.y0) / self.h)))
+
+    def inside(self, x, y):
+        x0, y0, x1, y1 = self.bbox
+        if not (x0 <= x <= x1 and y0 <= y <= y1):
+            return False
+        c = False
+        E = self.edges
+        for k in self.rows[self.row(y)]:
+            ax, ay, bx, by = E[k]
+            if (ay > y) != (by > y) and x < ax + (y - ay) * (bx - ax) / (by - ay):
+                c = not c
+        return c
+
+    def crosses(self, ax, ay, bx, by):
+        """線分が範囲の境界と交わるか"""
+        x0, y0, x1, y1 = self.bbox
+        if max(ax, bx) < x0 or min(ax, bx) > x1 or max(ay, by) < y0 or min(ay, by) > y1:
+            return False
+        E, seen = self.edges, set()
+        for r in range(self.row(min(ay, by)), self.row(max(ay, by)) + 1):
+            for k in self.rows[r]:
+                if k in seen:
+                    continue
+                seen.add(k)
+                cx, cy, dx, dy = E[k]
+                if ((_ccw(cx, cy, dx, dy, ax, ay) > 0) != (_ccw(cx, cy, dx, dy, bx, by) > 0) and
+                        (_ccw(ax, ay, bx, by, cx, cy) > 0) != (_ccw(ax, ay, bx, by, dx, dy) > 0)):
+                    return True
+        return False
+
+    def has_link(self, d, lid, partial):
+        """partial=True: 一部でも範囲に入るリンク / False: 全体が範囲に入るリンク"""
+        s = d.coords[d.c_off[lid]:d.c_off[lid + 1]]
+        xs, ys = s[0::2], s[1::2]
+        x0, y0, x1, y1 = self.bbox
+        if max(xs) < x0 or min(xs) > x1 or max(ys) < y0 or min(ys) > y1:
+            return False
+        for x, y in zip(xs, ys):
+            if self.inside(x, y) == partial:
+                if partial:
+                    return True     # 範囲内の点がある
+                return False        # 範囲外の点がある
+        cross = any(self.crosses(xs[k], ys[k], xs[k + 1], ys[k + 1]) for k in range(len(xs) - 1))
+        return cross if partial else not cross
+
+
+def area_select(d, req):
+    """条件に合うリンク番号(行政CD・道路種別・路線番号・MatchCodeの順)"""
+    types = parse_types(req.get('types'))
+    if types is not None and not types:
+        raise RouteError('道路種別が1つも選ばれていません')
+    cls, gyo = d.l_cls, d.l_gyo
+    if req.get('mode') == 'city':
+        try:
+            codes = {int(c) for c in req.get('cities') or []}
+        except (TypeError, ValueError):
+            raise RouteError('市区町村の指定が不正です')
+        if not codes:
+            raise RouteError('市区町村を選んでください')
+        if types is None:
+            lids = [i for i, g in enumerate(gyo) if g in codes]
+        else:
+            lids = [i for i, g in enumerate(gyo) if g in codes and cls[i] in types]
+    else:
+        poly = AreaPoly(req.get('poly') or [])
+        partial = req.get('partial', True) is not False
+        x0, y0, x1, y1 = poly.bbox
+        cand, _ = d.links_in(x0 / SCALE, y0 / SCALE, x1 / SCALE, y1 / SCALE, 9, 10 ** 9)
+        lids = [i for i in cand if (types is None or cls[i] in types) and poly.has_link(d, i, partial)]
+    if len(lids) > AREA_MAX:
+        raise RouteError('リンクが %s 本あり、Excelに入りきりません。範囲を分けるか道路種別で絞ってください' % format(len(lids), ','))
+    rno, mc = d.l_rno, d.mc
+    lids.sort(key=lambda i: (gyo[i], cls[i], rno[i], mc[i]))
+    return lids
+
+
+def area_json(d, lids):
+    """抽出結果の集計と地図表示用の形状"""
+    cls, ln, gyo, co, cof = d.l_cls, d.l_len, d.l_gyo, d.coords, d.c_off
+    by_cls, by_city = {}, collections.Counter()
+    W = S = 10 ** 12
+    E = N = -10 ** 12
+    for i in lids:
+        b = by_cls.setdefault(cls[i], [0, 0.0])
+        b[0] += 1
+        b[1] += ln[i]
+        by_city[gyo[i]] += 1
+        x, y = co[cof[i]], co[cof[i] + 1]
+        W, S, E, N = min(W, x), min(S, y), max(E, x), max(N, y)
+    out = {'v': d.ver, 'n': len(lids), 'len': round(sum(b[1] for b in by_cls.values())),
+           'byCls': [[c, CLS_NAMES.get(c, ''), b[0], round(b[1])] for c, b in sorted(by_cls.items())],
+           'cities': [[g, pref_name(g), city_name(g), n] for g, n in sorted(by_city.items())],
+           'draw': len(lids) <= AREA_DRAW_MAX, 'drawMax': AREA_DRAW_MAX, 'links': []}
+    if lids:
+        out['bbox'] = [W / SCALE, S / SCALE, E / SCALE, N / SCALE]
+    if out['draw']:
+        tol = round(max(E - W, N - S, 0) / 4000)   # 範囲全体を表示したときに見分けられない細かい形状点は省く
+        out['links'] = [[i, cls[i], delta(thin(d.link_coords(i), tol))] for i in lids]
+    return out
+
+
+AREA_HEADER = ['リンクMatchCode', '都道府県', '市区町村', '行政CD', '道路種別名', '路線名称', '自専道', 'リンク長(m)',
+               '交通規制', '規制速度(km/h)', 'センサス基本区間番号', 'センサス路線名称', '中点の緯度', '中点の経度']
+AREA_WIDTHS = [20, 10, 18, 8, 24, 26, 7, 11, 24, 13, 20, 26, 11, 11]
+AREA_RULES = [
+    ['1行の単位', 'DRMの1リンク（向きは無し。経路の「リンク拾い」と違い、正逆・リンク順番は出さない）'],
+    ['並び順', '行政CD → 道路種別 → 路線番号 → MatchCode の順'],
+    ['リンクMatchCode', 'DRMのMATCHCODEそのまま（メッシュ-ノード1(5桁)ノード2(5桁)）'],
+    ['都道府県・市区町村・行政CD', 'DRMの「行政CD」（リンクが属する市区町村。政令市は区）。名称は総務省の全国地方公共団体コードによる。'
+                          '合併などで今は無いコードは名称の後ろに（旧）。リンクが市区町村の境界をまたぐ場合も、DRMが付けた1つの市区町村になる'],
+    ['市区町村で選んだとき', '選んだ市区町村の行政CDを持つリンクをすべて出力'],
+    ['地図で囲んだとき', '「一部でも範囲に入るリンク」はリンクの線が少しでも範囲に掛かれば出力。「全体が範囲に入るリンク」は線全体が範囲の内側にあるものだけ'],
+    ['道路種別名', 'DRMの種別CDの名称。道路種別で絞り込んだ場合は選んだ種別だけ'],
+    ['路線名称', 'DRMの種別・路線番号・行政CDから作成（経路のExcel出力と同じ）'],
+    ['自専道', '自動車専用道路・高速道路系なら ○'],
+    ['リンク長(m)', 'DRMのリンク長'],
+    ['交通規制', 'DRMの交通規制種別コード。正方向＝ノード1→ノード2'],
+    ['規制速度(km/h)', 'DRMの規制速度。未調査は空欄'],
+    ['センサス基本区間番号・路線名称', '令和3年度 道路交通センサスの交通調査基本区間番号（11桁）と路線名。センサスの調査区間でないリンクは空欄'],
+    ['中点の緯度・経度', 'リンクの形状の真ん中あたりの点（世界測地系・度）'],
+]
+
+
+def area_rows(d, lids):
+    memo_c, memo_r = {}, {}
+    rows = []
+    for i in lids:
+        g = d.l_gyo[i]
+        kc = (d.l_cen[i], g // 1000, d.l_cyr[i])
+        if kc not in memo_c:
+            memo_c[kc] = census_info(d, i, True)
+        kr = (d.l_cls[i], d.l_rno[i], g)
+        if kr not in memo_r:
+            memo_r[kr] = d.route_name(i)
+        c = memo_c[kc]
+        pts = d.link_coords(i)
+        x, y = pts[len(pts) // 2] if len(pts) > 2 else ((pts[0][0] + pts[-1][0]) / 2, (pts[0][1] + pts[-1][1]) / 2)
+        rows.append([d.mc[i], pref_name(g), city_name(g), '%05d' % g, CLS_NAMES.get(d.l_cls[i], ''), memo_r[kr],
+                     '○' if d.l_hw[i] else '', round(d.l_len[i], 1), REG_NAMES.get(d.l_reg[i], str(d.l_reg[i])),
+                     d.l_kmh[i] if d.l_kmh_src[i] else '', c['cen'], c['cenName'], round(y / SCALE, 6), round(x / SCALE, 6)])
+    return rows
+
+
+def area_xlsx(d, req, lids):
+    types = parse_types(req.get('types'))
+    tnames = '全種別' if types is None else '・'.join(CLS_NAMES.get(c, str(c)) for c in sorted(types))
+    cond = [['DRMバージョン', d.ver]]
+    if req.get('mode') == 'city':
+        codes = sorted({int(c) for c in req.get('cities') or []})
+        cond.append(['範囲の指定', '市区町村で選択（%d 市区町村）' % len(codes)])
+        cond += [['市区町村', '%05d %s %s' % (c, pref_name(c), city_name(c))] for c in codes]
+    else:
+        cond.append(['範囲の指定', '地図で囲んだ範囲（%s）' % ('一部でも範囲に入るリンク' if req.get('partial', True) is not False
+                                                    else '全体が範囲に入るリンク')])
+        cond.append(['範囲の頂点(経度,緯度)', ' '.join('%.6f,%.6f' % (float(x), float(y)) for x, y in req.get('poly') or [])[:30000]])
+    cond += [['道路種別', tnames], ['リンク数', len(lids)], ['総延長(km)', round(sum(d.l_len[i] for i in lids) / 1000, 3)],
+             ['出力日時', datetime.datetime.now().strftime('%Y-%m-%d %H:%M')]]
+    return make_xlsx([
+        {'name': 'リンク一覧', 'header': AREA_HEADER, 'widths': AREA_WIDTHS, 'rows': area_rows(d, lids)},
+        {'name': '抽出条件', 'header': ['項目', '内容'], 'widths': [22, 100], 'rows': cond},
+        {'name': '出力ルール', 'header': ['項目', '説明'], 'widths': [28, 120], 'rows': AREA_RULES},
+    ])
 
 
 STORE = None
@@ -1791,6 +2019,13 @@ class Handler(SimpleHTTPRequestHandler):
                 w, s, e, n = (float(q[k]) for k in ('w', 's', 'e', 'n'))
                 labels, trunc = census_labels(d, w, s, e, n)
                 return self.send_json({'v': d.ver, 'labels': labels, 'truncated': trunc})
+            if u.path == '/api/area/cities':
+                # 範囲でリンク抽出: この版にある市区町村の一覧。here = 地図の中心に最も近いリンクの市区町村(都道府県の初期値用)
+                here = None
+                if 'lat' in q:
+                    nl = d.nearest_link(float(q['lon']), float(q['lat']))
+                    here = d.l_gyo[nl[0]] if nl else None
+                return self.send_json({'v': d.ver, 'cities': area_cities(d), 'here': here})
         except Exception as ex:
             return self.send_json({'error': str(ex)}, 400)
         self.send_error(404)
@@ -1915,6 +2150,33 @@ class Handler(SimpleHTTPRequestHandler):
                 return self.send_json({'error': str(ex)}, 400)
             usage('census_route', v=d.ver, ok=1, code=r['code'], dir=r['dir'], links=r['links'])
             return self.send_json(r)
+        if u.path in ('/api/area', '/api/area/xlsx'):
+            # 範囲でリンク抽出(市区町村 / 地図で囲んだ範囲 + 道路種別)。/api/area = 集計と地図表示用 / /api/area/xlsx = Excel
+            req = json.loads(body or b'{}')
+            d = self.drm(req.get('v') or STORE.default)
+            if d is None:
+                return
+            mode = 'city' if req.get('mode') == 'city' else 'poly'
+            ev = dict(v=d.ver, mode=mode, types=','.join(map(str, sorted(parse_types(req.get('types')) or []))) or None,
+                      cities=len(req.get('cities') or []) if mode == 'city' else None)
+            try:
+                t = time.time()
+                lids = area_select(d, req)
+                if u.path == '/api/area':
+                    usage('area', ok=1, links=len(lids), **ev)
+                    return self.send_json(dict(area_json(d, lids), sec=round(time.time() - t, 2)))
+                data = area_xlsx(d, req, lids)
+            except RouteError as ex:
+                if u.path == '/api/area':
+                    usage('area', ok=0, **ev)
+                return self.send_json({'error': str(ex)}, 400)
+            usage('area_out', links=len(lids), **ev)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if u.path == '/api/reverse':
             # 経路の逆方向(上下線分離区間は反対車線)を作る
             req = json.loads(body or b'{}')

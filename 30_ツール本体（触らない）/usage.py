@@ -29,6 +29,8 @@ EVENTS = {
     'find': 'ID検索',
     'census_route': 'センサス区間から経路を作成',   # 続けて経路探索(route)も記録されるので集計表には足さない
     'link_out': 'リンクExcel出力',
+    'area': '範囲でリンク抽出',
+    'area_out': '範囲でリンク抽出 Excel出力',
     'tk_view': 'トラカン グラフ表示',
     'tk_out': 'トラカン ダウンロード',
 }
@@ -38,6 +40,8 @@ METRICS = [
     ('route', 'リンク拾い 検索', {'route', 'reverse'}),
     ('find', 'ID検索', {'find'}),
     ('link_out', 'リンク拾い 出力', {'link_out'}),
+    ('area', '範囲抽出 検索', {'area'}),
+    ('area_out', '範囲抽出 出力', {'area_out'}),
     ('tk_view', 'トラカン 検索', {'tk_view'}),
     ('tk_out', 'トラカン 出力', {'tk_out'}),
 ]
