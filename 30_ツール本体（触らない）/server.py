@@ -1109,10 +1109,48 @@ def find_ids(d, q):
                 r['msg'] = 'リンクが多いため先頭3000本のみ表示'
             out.append(r)
             continue
+        m = RE_FIND_TK.fullmatch(t)
+        if m:
+            find_torakan(d, r, m.group(1), m.group(2))
+            out.append(r)
+            continue
         r['kind'] = 'unknown'
-        r['msg'] = '形式がわかりません（リンク：533946-061230B622 / ノード：533946-6123 / センサス区間：11桁の数字）'
+        r['msg'] = '形式がわかりません（リンク：533946-061230B622 / ノード：533946-6123 / センサス区間：11桁の数字 / 直轄トラカン：7～8桁の数字）'
         out.append(r)
     return out, len(toks) > FIND_MAX_TOKENS
+
+
+RE_FIND_TK = re.compile(r'([JC])?-?(\d{7,8})')   # 直轄トラカン(国交省)の常時観測点コード。J-/C- 付き(ツール内のID)も可
+
+
+def find_torakan(d, r, pre, code):
+    """直轄トラカンの番号 → 地点と対応するDRMリンク。
+    リンクは torakan.json を作った版(drmVer)で対応付けたもの。別の版で同じMatchCodeが無ければ、地点に最も近いリンク(50m以内)"""
+    r['kind'] = 'torakan'
+    t = torakan_data()
+    if not t:
+        r['msg'] = '直轄トラカンのデータがありません'
+        return
+    key = code.lstrip('0')
+    hits = [s for s in t['sites'] if s['code'].lstrip('0') == key and (not pre or s['id'][0] == pre)]
+    if not hits:
+        r['msg'] = '直轄トラカン（国交省 交通量API）にない番号です'
+        return
+    s = hits[0]
+    r['site'] = {k: s.get(k) for k in ('id', 'kind', 'code', 'lat', 'lon', 'cen', 'cenName')}
+    lid = None
+    if s.get('linkMc'):
+        hit = find_mc(d, s['linkMc'])
+        if hit:
+            lid = hit[0]
+    if lid is None:
+        near = d.nearest_link(s['lon'], s['lat'])
+        if near and near[1] <= 50:
+            lid = near[0]
+            r['msg'] = 'DRM%s に対応リンクのMatchCodeが無いため、地点に最も近いリンク（%dm）を表示' % (d.ver, round(near[1]))
+        else:
+            r['msg'] = '地点の近く（50m以内）にDRMリンクがありません'
+    r['links'] = [find_link_json(d, lid)] if lid is not None else []
 
 
 # ---------------------------------------------------------------------------
@@ -2011,7 +2049,7 @@ class Handler(SimpleHTTPRequestHandler):
             if u.path == '/api/find':
                 items, trunc = find_ids(d, q.get('q', ''))
                 if not q.get('nolog'):   # 画面側の補助的な検索(センサス区間の強調など)は数えない
-                    usage('find', v=d.ver, n=len(items), hit=sum(1 for r in items if r.get('links') or r.get('node')),
+                    usage('find', v=d.ver, n=len(items), hit=sum(1 for r in items if r.get('links') or r.get('node') or r.get('site')),
                           kinds=','.join(sorted({r['kind'] for r in items})), q=q.get('q', '')[:200])
                 return self.send_json({'v': d.ver, 'items': items, 'truncated': trunc})
             if u.path == '/api/census':
