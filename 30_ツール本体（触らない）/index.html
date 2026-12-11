@@ -259,7 +259,7 @@
         <button id="btnUsage" title="どの支社・役職の人が、どの機能をどれくらい使っているか">利用状況</button>
       </div>
       <div class="find">
-        <textarea id="findQ" rows="1" placeholder="ID検索：リンクMatchCode／ノード番号／センサス区間番号（Excelから複数貼付可）" title="例）リンク 533946-061230B622 ／ ノード 533946-6123 ／ センサス区間 23110100010（11桁）&#10;Enterで検索（Shift+Enterで改行）。表示中のDRM版で探します"></textarea>
+        <textarea id="findQ" rows="1" placeholder="ID検索：リンクMatchCode／ノード番号／センサス区間番号／直轄トラカン番号（Excelから複数貼付可）" title="例）リンク 533946-061230B622 ／ ノード 533946-6123 ／ センサス区間 23110100010（11桁）／ 直轄トラカン 10110010（常時観測点コード7～8桁）&#10;Enterで検索（Shift+Enterで改行）。表示中のDRM版で探します"></textarea>
         <button id="btnFind">検索</button>
       </div>
       <label class="opt">経路の選び方：
@@ -1467,7 +1467,7 @@ function renderDetail() {
       8. 経路ごとに <b>道路種別</b> をチェック → チェックした種別のリンクだけで経路を探索（対象外は地図上で薄く表示）<br>
       9. リンク順番は経路ごとに「始点側から」「終点側から」を切替可（経路・正逆・MatchCodeは変わりません）<br>
       10. 「Excel出力」でファイル名を入れて全経路のリンクを出力（ダウンロードフォルダに保存。保存先を選びたいときはEdgeの設定で「ダウンロード時の動作を毎回確認する」をオン）（シート「東京戦略室方式」：MatchCode＋正逆 / シート「中部方式」：ノード番号を上流→下流に並べたMatchCode。両シートにR3センサスの基本区間番号・路線名称・方向(上り/下り)も出力）。<b>各列の詳しいルール</b>は出力Excelの「出力ルール」シート、またはツールフォルダの「20_使い方と出力ルール（見なくても良い）.txt」<br>
-      11. <b>ID検索</b>（検算用）：上の欄にリンクMatchCode（中部方式の並びも可）・ノード番号・センサス区間番号（11桁）を入れてEnter → 該当するリンク・ノードを地図に<b>ピンク</b>で表示し、種別・路線名・センサス区間・規制などを一覧表示。Excelから縦に複数貼り付けて一度に検索できます（表示中のDRM版で検索）<br>
+      11. <b>ID検索</b>（検算用）：上の欄にリンクMatchCode（中部方式の並びも可）・ノード番号・センサス区間番号（11桁）・直轄トラカン番号（常時観測点コード7～8桁）を入れてEnter → 該当するリンク・ノード・トラカン地点を地図に<b>ピンク</b>で表示し、種別・路線名・センサス区間・規制などを一覧表示。Excelから縦に複数貼り付けて一度に検索できます（表示中のDRM版で検索）<br>
       12. <b>リンク上の距離</b>：DRMリンクにマウスを乗せると、起点ノードからその地点までの距離を表示（一方通行は上流側、双方向はノード1が起点）。<b>右クリック</b>で固定すると、緑の「起」を任意のノードへ、黄の地点を任意のリンク上へドラッグでき、紫の測る経路の線をドラッグすると経由ノード・経由リンクを追加できます（経由地は右クリックで削除）。経路は距離優先で探し、地点のリンクは形状に沿って測ってDRMのリンク長に比例配分。コピーで 起点ノード・MatchCode・距離 を貼り付けられます<br>
       13. <b>番号のコピー</b>：DRMリンクをクリックするとリンク番号（MatchCode）・両端のノード番号・センサス区間番号を、ノード（白丸）をクリックするとノード番号・緯度経度を表示し、それぞれ「コピー」で貼り付けられます（始点・終点を選んでいる最中は、これまでどおり経路の選択）<br>
       14. <b>下絵</b>：地図右上のボタンで 地理院（淡色・標準）／Googleマップ／Google航空写真 を切替（選んだ下絵はこのPCで覚えます）<br>
@@ -2054,18 +2054,18 @@ $('tkdlGo').onclick = async () => {
 // ---------- ID検索(検算用) ----------
 // リンクMatchCode(中部方式の並びも可)・ノード番号・センサス区間番号(11桁。10桁はDRMの調査単位)から探して地図に表示する
 const FIND_COLOR = '#db2777';
-const FIND_KIND = {link:'リンク', node:'ノード', census:'センサス区間', unknown:'形式不明'};
+const FIND_KIND = {link:'リンク', node:'ノード', census:'センサス区間', torakan:'直轄トラカン', unknown:'形式不明'};
 const findLayer = L.layerGroup().addTo(map);
 let findRes = null;
 async function runFind() {
   const q = $('findQ').value.trim();
-  if (!q) { toast('リンクMatchCode・ノード番号・センサス区間番号を入れてください'); return; }
+  if (!q) { toast('リンクMatchCode・ノード番号・センサス区間番号・直轄トラカン番号を入れてください'); return; }
   $('btnFind').disabled = true;
   try {
     const j = await api(`/api/find?v=${curVer()}&q=${encodeURIComponent(q)}`);
     j.items.forEach(x => (x.links || []).forEach(l => l.pts = undelta(l.c)));
     findRes = j; renderFind();
-    const pts = j.items.flatMap(x => (x.links || []).flatMap(l => l.pts).concat(x.node ? [[x.node.lat, x.node.lon]] : []));
+    const pts = j.items.flatMap(findPts);
     if (pts.length) map.fitBounds(L.latLngBounds(pts), {maxZoom:17, padding:[60, 60]});
     else toast(`DRM${j.v} に見つかりませんでした`, 4000);
   } catch (e) { alert('検索できませんでした: ' + e.message); }
@@ -2077,15 +2077,17 @@ function renderFind() {
   const j = findRes;
   findLayer.clearLayers();
   if (!j) { $('findPanel').style.display = 'none'; return; }
-  const hit = x => !!((x.links && x.links.length) || x.node);
+  const hit = x => !!((x.links && x.links.length) || x.node || x.site);
   $('findTitle').textContent = `ID検索の結果（${verLabel(j.v)}）：${j.items.filter(hit).length} / ${j.items.length} 件` + (j.truncated ? '（先頭500件まで）' : '');
   $('findBody').innerHTML = j.items.map((x, i) => {
     const ls = x.links || [];
     const km = ls.reduce((s, l) => s + l.len, 0) / 1000;
-    const sub = x.kind === 'census' && ls.length ? `（${ls.length}リンク・${km.toFixed(2)}km）` : x.kind === 'node' && x.node ? `（接続リンク ${ls.length} 本）` : '';
+    const sub = x.kind === 'census' && ls.length ? `（${ls.length}リンク・${km.toFixed(2)}km）` : x.kind === 'node' && x.node ? `（接続リンク ${ls.length} 本）` :
+      x.site ? `（${x.site.kind}${x.site.cen ? '・センサス ' + x.site.cen + ' ' + esc(x.site.cenName || '') : ''}）` : '';
     return `<div class="fd-item${hit(x) ? '' : ' ng'}"><div class="fd-q" data-i="${i}" title="クリックで地図を移動"><span class="k">${FIND_KIND[x.kind]}</span>${esc(x.q)}${x.cenName ? ' ' + esc(x.cenName) : ''}${sub}</div>
       ${hit(x) ? (x.msg ? `<div class="fd-msg">${esc(x.msg)}</div>` : '') : `<div class="fd-msg">${esc(x.msg || `DRM${j.v} に見つかりません`)}</div>`}
       ${x.kind === 'census' && ls.length && /^\d{11}$/.test(x.q) ? cenPickHtml(x.q) : ''}
+      ${x.site ? `<div class="fd-msg" style="color:inherit"><button class="small" data-tk="${i}">グラフを開く</button>（平日平均とセンサスの比較）</div>` : ''}
       ${ls.map((l, k) => `<div class="fd-link" data-i="${i}" data-k="${k}">${x.kind === 'link' ? '' : l.mc + ' '}<span class="sub">${findLinkInfo(l)}</span></div>`).join('')}</div>`;
   }).join('');
   for (const x of j.items) {
@@ -2096,10 +2098,14 @@ function renderFind() {
     }
     if (x.node) L.circleMarker([x.node.lat, x.node.lon], {renderer:routeRenderer, radius:9, color:'#fff', weight:3, fillColor:FIND_COLOR, fillOpacity:1, bubblingMouseEvents:false})
       .bindTooltip(`<b>ノード ${esc(x.q)}</b><br>接続リンク ${(x.links || []).length} 本`).addTo(findLayer);
+    if (x.site) L.marker([x.site.lat, x.site.lon], {zIndexOffset:1000, icon:L.divIcon({className:'', iconSize:[20, 20], iconAnchor:[10, 10],
+        html:`<div class="tk-icon" style="width:20px;height:20px;background:${FIND_COLOR};border:3px solid #fff"></div>`})})
+      .bindTooltip(`<b>直轄トラカン（${x.site.kind}）${esc(x.site.code)}</b><br>クリックでグラフ`).on('click', () => openTorakan(x.site.id, [x.site.lat, x.site.lon])).addTo(findLayer);
   }
   if ($('areaPanel').style.display !== 'none') closeArea();   // 同じ場所に出すため
   $('findPanel').style.display = '';
 }
+const findPts = x => (x.links || []).flatMap(l => l.pts).concat(x.node ? [[x.node.lat, x.node.lon]] : [], x.site ? [[x.site.lat, x.site.lon]] : []);
 function flashFind(pts) {
   const hl = L.polyline(pts, {renderer:routeRenderer, color:'#ffeb3b', weight:12, opacity:.9, interactive:false}).addTo(map);
   setTimeout(() => map.removeLayer(hl), 1500);
@@ -2107,6 +2113,8 @@ function flashFind(pts) {
 $('findBody').onclick = ev => {
   const c = ev.target.closest('[data-cen]');
   if (c) { pickCensus(c.dataset.cen, c.dataset.dir); return; }
+  const tk = ev.target.closest('[data-tk]');
+  if (tk && findRes) { const s = findRes.items[+tk.dataset.tk].site; map.setView([s.lat, s.lon], Math.max(map.getZoom(), 16)); openTorakan(s.id, [s.lat, s.lon]); return; }
   const el = ev.target.closest('[data-i]');
   if (!el || !findRes) return;
   const x = findRes.items[+el.dataset.i];
@@ -2114,7 +2122,7 @@ $('findBody').onclick = ev => {
     const l = x.links[+el.dataset.k];
     map.fitBounds(L.latLngBounds(l.pts), {maxZoom:18, padding:[80, 80]}); flashFind(l.pts); return;
   }
-  const pts = (x.links || []).flatMap(l => l.pts).concat(x.node ? [[x.node.lat, x.node.lon]] : []);
+  const pts = findPts(x);
   if (pts.length) map.fitBounds(L.latLngBounds(pts), {maxZoom:17, padding:[60, 60]});
 };
 $('btnFind').onclick = runFind;
