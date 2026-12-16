@@ -614,11 +614,11 @@ class Store:
         self.labels = {v: region_label(fs) for v, fs in self.sources.items()}
         nat = sorted([v for v in self.sources if self.labels[v] == '全国'], reverse=True)
         self.default = nat[0] if nat else max(self.sources)
-        # 版番号 = 平成換算の年度(上2桁) + 月(下2桁) の基準年月。1〜3月は翌年 (3803 → 平成38年度=2026年度の3月 = 2027年3月時点)
+        # 版番号 = 平成換算の年(上2桁) + 月(下2桁) の基準年月 (3803 → 平成38年=2026年の3月 = 2026年3月時点)
         for v in self.labels:
             mon = int(v[2:])
             if 1 <= mon <= 12:
-                year = 1988 + int(v[:2]) + (1 if mon <= 3 else 0)
+                year = 1988 + int(v[:2])
                 self.labels[v] = '・'.join(x for x in (self.labels[v], '%d年%d月時点' % (year, mon)) if x)
         self.loaded = collections.OrderedDict()      # 版 → DRM (古い順)
         self.state = {v: {'stage': '未読込', 'pct': 0, 'ready': False, 'error': None, 'loading': False} for v in self.sources}
